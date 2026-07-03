@@ -1,21 +1,19 @@
-from datetime import datetime
-from google.cloud import bigquery
-from shapely.wkt import loads
-from celery import Celery
-from datetime import datetime, timedelta
-from redis_sr import RedisSR
-
-
 import os
-import geopandas as gpd
-import pandas as pd
 import traceback
-import folium
+from datetime import datetime, timedelta
+
 import branca.colormap as cm
 import folium
 import folium.plugins as plugins
+import geopandas as gpd
+import pandas as pd
 import pytz
+from celery import Celery
+from google.cloud import bigquery
+from shapely.wkt import loads
 
+import gps_api
+from redis_sr import RedisSR
 
 app = Celery("main", broker=os.getenv("REDIS_CELERY"))
 app.conf.timezone = "UTC"
@@ -138,7 +136,6 @@ def create_map(data=None):
 
     # Adiciona icones de qtd de veiculos parados/fora da rota
     for i in range(0, len(df_geo)):
-
         pin_count = df_geo.iloc[i].total_veiculo_problema
 
         pin = False
@@ -195,128 +192,13 @@ def cache_mapa():
 
 
 def load_gps(datahora, data_versao_gtfs):
-    # Carrega dados da operação
-    gps = f"""
-    -- 1. Puxa dados de posição de GPS dos ônibus e flag indicativa de parada
-    with gps AS (
-      SELECT
-        servico,
-        id_veiculo,
-        latitude,
-        longitude,
-        ST_GEOGPOINT(longitude, latitude) posicao_veiculo,
-        timestamp_gps,
-        CASE
-          WHEN status = "Parado garagem" THEN 0
-          WHEN status LIKE "Parado %" THEN 1
-        ELSE
-        0
-      END
-        AS indicador_veiculo_parado
-      FROM
-        `rj-smtr.br_rj_riodejaneiro_veiculos.gps_sppo_15_minutos`
-      WHERE
-        DATA = "{datahora.date()}"
-        AND timestamp_gps BETWEEN "{datahora - timedelta(hours=1)}"
-        AND "{datahora}" ),
-    
-    
-    -- 2. Puxa dados das rotas (shapes) dos serviços de onibus
-      shapes AS (
-      SELECT
-        t1.*,
-        t2.trip_short_name AS servico
-      FROM (
-        SELECT
-          *
-        FROM
-          `rj-smtr.gtfs.shapes_geom`
-        WHERE
-          feed_start_date = "{data_versao_gtfs}") t1
-      INNER JOIN (
-        SELECT
-          DISTINCT trip_short_name,
-          shape_id
-        FROM
-          `rj-smtr.gtfs.trips`
-        WHERE
-          feed_start_date = "{data_versao_gtfs}") t2
-      USING
-        (shape_id) ),
-    
-    
-      -- 3. Adiciona indicador de veiculo fora da rota (shape)
-      aux_gps_rota AS (
-      SELECT
-        gps.*,
-        shape_id,
-        case when ST_DWITHIN(ST_GEOGPOINT(longitude, latitude), shape, 50) then 0 else 1 end AS indicador_veiculo_fora_rota
-      FROM
-        gps
-      LEFT JOIN
-        shapes
-      USING
-        (servico) ),
-      gps_rota AS (
-      SELECT
-        * EXCEPT(rn)
-      FROM (
-        SELECT
-          *,
-          ROW_NUMBER() OVER (PARTITION BY id_veiculo, timestamp_gps ORDER BY indicador_veiculo_fora_rota) AS rn
-        FROM
-          aux_gps_rota )
-      WHERE
-        rn = 1 ),
-    
-    
-    -- 4. Calcula tempo acumulado de veiculo parado e/ou fora de rota
-      gps_acumulado as (select
-          g.servico,
-          g.id_veiculo,
-          g.timestamp_gps,
-          g.latitude,
-          g.longitude,
-          g.posicao_veiculo,
-          sum(indicador_veiculo_fora_rota) OVER (
-            PARTITION BY servico, id_veiculo
-            ORDER BY timestamp_gps
-            ROWS BETWEEN 10 PRECEDING AND CURRENT ROW
-          ) = 10 AS indicador_veiculo_fora_rota_10_min,
-          sum(indicador_veiculo_fora_rota) OVER (
-            PARTITION BY servico, id_veiculo
-            ORDER BY timestamp_gps
-            ROWS BETWEEN 30 PRECEDING AND CURRENT ROW
-          ) = 30 AS indicador_veiculo_fora_rota_30_min,
-          sum(indicador_veiculo_fora_rota) OVER (
-            PARTITION BY servico, id_veiculo
-            ORDER BY timestamp_gps
-            ROWS BETWEEN 60 PRECEDING AND CURRENT ROW
-          ) = 60 AS indicador_veiculo_fora_rota_1_hora,
-          sum(indicador_veiculo_parado) OVER (
-            PARTITION BY servico, id_veiculo
-            ORDER BY timestamp_gps
-            ROWS BETWEEN 10 PRECEDING AND CURRENT ROW
-          ) = 10 AS indicador_veiculo_parado_10_min,
-          sum(indicador_veiculo_parado) OVER (
-            PARTITION BY servico, id_veiculo
-            ORDER BY timestamp_gps
-            ROWS BETWEEN 30 PRECEDING AND CURRENT ROW
-          ) = 30 AS indicador_veiculo_parado_30_min,
-          sum(indicador_veiculo_parado) OVER (
-            PARTITION BY servico, id_veiculo
-            ORDER BY timestamp_gps
-            ROWS BETWEEN 60 PRECEDING AND CURRENT ROW
-          ) = 60 AS indicador_veiculo_parado_1_hora
-        from gps_rota g
-        WHERE timestamp_gps between "{(datahora - timedelta(minutes=15))}" and "{datahora}"
-    )
-    SELECT 
-      *
-    FROM gps_acumulado
-    """
+    # Carrega posições de GPS direto da API pública e calcula os indicadores
     client = bigquery.Client(project="rj-smtr")
-    return client.query(gps).to_dataframe()
+    df_pings, max_ts = gps_api.fetch_gps_api(datahora, bq_client=client)
+    shapes_gdf = gps_api.load_shapes_servico(data_versao_gtfs, bq_client=client)
+    garagens_gdf = gps_api.load_garagens(datahora, bq_client=client)
+    df = gps_api.compute_gps_indicators(df_pings, datahora, shapes_gdf, garagens_gdf)
+    return df, max_ts
 
 
 def load_tiles(datahora):
@@ -401,21 +283,6 @@ def load_tiles(datahora):
     return client.query(geo_tiles).to_dataframe()
 
 
-def get_gps_data_last_update(datahora):
-    query = f"""
-    SELECT 
-      MAX(timestamp_gps)
-    FROM 
-      `rj-smtr.br_rj_riodejaneiro_veiculos.gps_sppo_15_minutos`
-    WHERE
-      data >= "{(datahora - timedelta(hours=24)).date()}"
-  """
-    client = bigquery.Client(project="rj-smtr")
-    last_update = client.query(query=query).to_dataframe().iloc[0, 0]
-    return last_update
-
-
-
 def get_rain_data_last_update(datahora):
     query = f"""
       SELECT
@@ -450,8 +317,9 @@ def main():
         # datahora -= timedelta(hours=3)
 
         print(">>> Loading gps:", datetime.now())
-        df_gps = load_gps(datahora=datahora, data_versao_gtfs=data_versao_gtfs)
-        gps_data_last_update = get_gps_data_last_update(datahora)
+        df_gps, gps_data_last_update = load_gps(
+            datahora=datahora, data_versao_gtfs=data_versao_gtfs
+        )
         df_gps.posicao_veiculo = df_gps.posicao_veiculo.astype(str).apply(loads)
         df_gps_geo = gpd.GeoDataFrame(
             data=df_gps, geometry=df_gps.posicao_veiculo, crs=4326
@@ -465,7 +333,9 @@ def main():
         print("Loading tiles")
         df_tiles = load_tiles(datahora=datahora)
         df_tiles.tile = df_tiles.tile.astype(str).apply(loads)
-        df_tiles.horario_leitura_estacao = pd.to_datetime(df_tiles.horario_leitura_estacao)
+        df_tiles.horario_leitura_estacao = pd.to_datetime(
+            df_tiles.horario_leitura_estacao
+        )
         df_tiles_geo = gpd.GeoDataFrame(data=df_tiles, geometry=df_tiles.tile, crs=4326)
         print(
             f"Built tiles geo!\nColumns:{df_tiles_geo.columns}\nSize:{len(df_tiles_geo)}"
@@ -529,7 +399,6 @@ def main():
             for servico, total in lista:
                 s += f"{servico}: {total}, "
             servicos_dict[tile_id] = s
-
 
         servicos_df = pd.DataFrame(
             servicos_dict.items(), columns=["tile_id", "servicos"]
